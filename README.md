@@ -12,6 +12,9 @@ Production-ready Tampermonkey/Greasemonkey userscript that enhances the Meiro.io
 - **Autosave** - Automatic saving in campaign editor with configurable interval (90s default), toggle switch and countdown timer
 - **Editor Layout** - Removes inner scrolling from campaign/template editor, expands iframe to match content height, sticky sidebar for element panel
 
+- **Export destination filter** - "Export to" button on Custom segments list filters segments by active export destination (multi-select, OR)
+- **Bulk delete** - Checkboxes on Custom segments list rows (plus select-all in the header) and a "Delete selected" action that moves segments to Trash after confirmation
+
 ## Installation
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/) (Chrome/Edge/Firefox) or [Greasemonkey](https://www.greasespot.net/) (Firefox)
@@ -73,6 +76,15 @@ const CONFIG = {
 - Sidebar has internal scroll when content exceeds viewport height
 - Polls every 1 second for iframe height and sidebar state
 - Works on both `/campaigns/` and `/templates/` pages
+
+### v1.8.0
+- New "Export to" button next to "Others" on `/segments/custom`
+- Destinations are loaded dynamically from the Meiro API; selecting one or more shows segments actively exporting to any of them
+- Active export = repetitive schedule with at least one time entry, or static schedule in the future
+- Respects native My segments / Shared with me / Others, search and tag filters
+- Native table is hidden (not removed) while the filter is active; unchecking all restores it
+- Bulk delete: row checkboxes (native table and filtered list) and a select-all checkbox in the Name header; selection bar with "Delete selected" and "Clear selection"
+- Deletion asks for confirmation in an in-page modal, deletes sequentially with progress, and reports failures (name and HTTP status); segments go to Meiro's Trash and can be restored from there
 
 ### UI improvements
 - Wider content areas for better workspace

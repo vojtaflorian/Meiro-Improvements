@@ -1,0 +1,8 @@
+.clasp.json
+node_modules/
+.DS_Store
+*.env
+credentials.json
+service-account*.json
+docs/plans/
+plans/
