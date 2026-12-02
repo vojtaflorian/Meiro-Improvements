@@ -12,7 +12,8 @@ Production-ready Tampermonkey/Greasemonkey userscript that enhances the Meiro.io
 - **Autosave** - Automatic saving in campaign editor with configurable interval (90s default), toggle switch and countdown timer
 - **Editor Layout** - Removes inner scrolling from campaign/template editor, expands iframe to match content height, sticky sidebar for element panel
 
-- **Export destination filter** - "Export to" button on Custom segments list filters segments by active export destination (multi-select, OR)
+- **Export destination filter** - "Export to" button on Custom segments list filters segments by active export destination (multi-select, OR) and by "Last run failed"
+- **Export parameters** - Segment name cells (native table and filtered list) show the parameters of each active export, e.g. `Facebook Custom Audience: FB_Meiro_RFM2spici · 120205531773880057`
 - **Bulk delete** - Checkboxes on Custom segments list rows (plus select-all in the header) and a "Delete selected" action that moves segments to Trash after confirmation
 
 ## Installation
@@ -76,6 +77,13 @@ const CONFIG = {
 - Sidebar has internal scroll when content exceeds viewport height
 - Polls every 1 second for iframe height and sidebar state
 - Works on both `/campaigns/` and `/templates/` pages
+
+### v1.9.0
+- Export parameters are shown under each segment name (native table and filtered list), one grey line per active export destination; values follow the destination's parameter order and empty values are skipped
+- New "Last run failed" checkbox in the "Export to" dropdown (counted in the button label); only ACTIVE exports count, and the newest finished/error run per destination decides (waiting/running runs are ignored)
+- With destinations selected the failed run must be among the selected ones (AND); alone it matches any active destination
+- Export runs are fetched per segment in batches of 6 with progress ("Checking export runs… 12/60"), cached per page visit and re-fetched after the checkbox is toggled off and on; segments that could not be checked are excluded and counted in the count line
+- Failed rows show a red "Last run failed: <destination> (<date>)" line
 
 ### v1.8.0
 - New "Export to" button next to "Others" on `/segments/custom`

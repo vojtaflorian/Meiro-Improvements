@@ -6,6 +6,9 @@ const {
   formatProfilesCount,
   formatExportDate,
   parseSegmentListParams,
+  getActiveDestinationIds,
+  formatExportParams,
+  getFailedDestinationIds,
 } = require("../meiro-improvements.user.js");
 
 const NOW = new Date("2026-11-10T12:00:00Z");
@@ -128,4 +131,94 @@ test("summarizeDeleteResults", () => {
   assert.strictEqual(summarizeDeleteResults([]), "0 moved to Trash");
   const many = Array.from({ length: 7 }, (_, i) => ({ id: String(i), name: `N${i}`, ok: false, status: 500 }));
   assert.match(summarizeDeleteResults(many), /7 failed: .*, and 2 more$/);
+});
+
+const DESTINATIONS = [
+  {
+    id: 1001,
+    name: "Facebook Custom Audience",
+    settings: {
+      mi_workspace_variables: [{ name: "fb_audience_name" }, { name: "fb_audience_id" }, { name: "retention_days" }],
+    },
+  },
+  { id: 1003, name: "Google Analytics", settings: { mi_workspace_variables: [{ name: "ga_audience_name" }] } },
+  { id: 2, name: "CSV", settings: { mi_workspace_variables: [] } },
+];
+const withParams = (destination_parameters, schedules = []) => ({ settings: { destination_parameters }, schedules });
+
+test("getActiveDestinationIds lists unique active destinations", () => {
+  const segment = {
+    schedules: [repetitive(1001, [timeEntry]), repetitive(1001, [timeEntry]), repetitive(2, []), repetitive(1003, [timeEntry])],
+  };
+  assert.deepStrictEqual(getActiveDestinationIds(segment, NOW), ["1001", "1003"]);
+  assert.deepStrictEqual(getActiveDestinationIds(null, NOW), []);
+});
+
+test("formatExportParams orders values by workspace variables and appends unknown keys", () => {
+  const segment = withParams({ 1001: { extra: "x", retention_days: "30", fb_audience_id: "123", fb_audience_name: "Name" } });
+  assert.deepStrictEqual(formatExportParams(segment, DESTINATIONS, ["1001"]), [
+    "Facebook Custom Audience: Name · 123 · 30 · x",
+  ]);
+});
+
+test("formatExportParams skips empty, null and undefined, coerces and trims", () => {
+  const segment = withParams({ 1001: { fb_audience_name: " Name ", fb_audience_id: 42, retention_days: "", extra: null, other: undefined } });
+  assert.deepStrictEqual(formatExportParams(segment, DESTINATIONS, ["1001"]), ["Facebook Custom Audience: Name · 42"]);
+});
+
+test("formatExportParams shows the name only without parameter values", () => {
+  const segment = withParams({ 1001: { fb_audience_name: "", retention_days: "  " } });
+  assert.deepStrictEqual(formatExportParams(segment, DESTINATIONS, ["1001", 2]), ["Facebook Custom Audience", "CSV"]);
+});
+
+test("formatExportParams handles missing settings and destination_parameters", () => {
+  assert.deepStrictEqual(formatExportParams({ settings: null }, DESTINATIONS, ["1003"]), ["Google Analytics"]);
+  assert.deepStrictEqual(formatExportParams({}, DESTINATIONS, ["1003"]), ["Google Analytics"]);
+  assert.deepStrictEqual(formatExportParams({ settings: {} }, DESTINATIONS, ["1003"]), ["Google Analytics"]);
+  assert.deepStrictEqual(formatExportParams(null, DESTINATIONS, []), []);
+});
+
+test("formatExportParams only describes the given active destinations", () => {
+  const segment = withParams({ 1001: { fb_audience_name: "A" }, 1003: { ga_audience_name: "B" } });
+  assert.deepStrictEqual(formatExportParams(segment, DESTINATIONS, new Set(["1003"])), ["Google Analytics: B"]);
+});
+
+const run = (destination, status, created) => ({ segment_export_destination_id: destination, status, created });
+const exporting = (...ids) => ({ schedules: ids.map((id) => repetitive(id, [timeEntry])) });
+
+test("getFailedDestinationIds: newest run is error", () => {
+  const exports = [run(1001, "error", "2026-11-30T02:02:34"), run(1001, "finished", "2026-11-29T02:00:00")];
+  assert.deepStrictEqual(getFailedDestinationIds(exporting(1001), exports, NOW), [
+    { destinationId: "1001", created: "2026-11-30T02:02:34" },
+  ]);
+});
+
+test("getFailedDestinationIds: newest finished after older error is not failed", () => {
+  const exports = [run(1001, "finished", "2026-11-30T02:00:00"), run(1001, "error", "2026-11-29T02:00:00")];
+  assert.deepStrictEqual(getFailedDestinationIds(exporting(1001), exports, NOW), []);
+});
+
+test("getFailedDestinationIds ignores waiting/running and falls back to the previous run", () => {
+  const exports = [
+    run(1001, "running", "2026-11-30T03:00:00"),
+    run(1001, "waiting", "2026-11-30T02:30:00"),
+    run(1001, "error", "2026-11-29T02:00:00"),
+    run(1003, "waiting", "2026-11-30T03:00:00"),
+    run(1003, "finished", "2026-11-29T02:00:00"),
+  ];
+  assert.deepStrictEqual(getFailedDestinationIds(exporting(1001, 1003), exports, NOW), [
+    { destinationId: "1001", created: "2026-11-29T02:00:00" },
+  ]);
+});
+
+test("getFailedDestinationIds ignores runs of non-active destinations", () => {
+  const segment = { schedules: [repetitive(1001, [timeEntry]), repetitive(1003, [])] };
+  const exports = [run(1003, "error", "2026-11-30T02:00:00")];
+  assert.deepStrictEqual(getFailedDestinationIds(segment, exports, NOW), []);
+});
+
+test("getFailedDestinationIds returns [] for empty or null input", () => {
+  assert.deepStrictEqual(getFailedDestinationIds(exporting(1001), [], NOW), []);
+  assert.deepStrictEqual(getFailedDestinationIds(exporting(1001), null, NOW), []);
+  assert.deepStrictEqual(getFailedDestinationIds(null, [run(1001, "error", "2026-11-30T02:00:00")], NOW), []);
 });

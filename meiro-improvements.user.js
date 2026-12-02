@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Meiro Improvements
-// @version      1.8.0
+// @version      1.9.0
 // @description  Meiro Better Workflow - fixed sort button functionality
 // @author       Vojta Florian
 // @match        *.meiro.io/*
@@ -109,6 +109,8 @@
       parallelPages: 4, // pages requested at once
       syncDelay: 100, // milliseconds, debounce for DOM mutations
       reloadDelay: 300, // milliseconds, debounce for native filter changes
+      runsCheckBatch: 6, // segments whose export runs are requested at once
+      runsLimit: 50, // newest export runs fetched per segment
     },
 
     // Resource management
@@ -2874,6 +2876,90 @@
   }
 
   /**
+   * Get all destination IDs (as strings) the segment actively exports to
+   * @param {Object} segment - Segment object
+   * @param {Date} now - Reference time
+   * @returns {string[]} Unique active destination IDs in schedule order
+   */
+  function getActiveDestinationIds(segment, now) {
+    if (!segment || !Array.isArray(segment.schedules)) return [];
+    const ids = [];
+    for (const schedule of segment.schedules) {
+      if (!schedule) continue;
+      const id = String(schedule.destination_id);
+      if (isExportActive(schedule, now) && !ids.includes(id)) ids.push(id);
+    }
+    return ids;
+  }
+
+  /**
+   * Build the export parameter lines of a segment, one per given active destination,
+   * e.g. "Facebook Custom Audience: FB_Meiro_RFM2spici · 120205531773880057"
+   * Values follow the destination's mi_workspace_variables order, unknown keys come last.
+   * @param {Object} segment - Segment object (settings.destination_parameters keyed by destination ID)
+   * @param {Object[]} destinations - Destination objects
+   * @param {Array<string|number>|Set<string|number>} activeDestinationIds - Destinations to describe
+   * @returns {string[]} Lines (destination name only when it has no parameter values)
+   */
+  function formatExportParams(segment, destinations, activeDestinationIds) {
+    const ids = Array.from(new Set(Array.from(activeDestinationIds || [], String)));
+    const all = segment && segment.settings && segment.settings.destination_parameters;
+    const paramsById = all && typeof all === "object" ? all : {};
+    const list = Array.isArray(destinations) ? destinations : [];
+    const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+    const lines = [];
+    for (const id of ids) {
+      const destination = list.find((d) => d && String(d.id) === id);
+      const name = destination && destination.name ? String(destination.name) : id;
+      const own = has(paramsById, id) && paramsById[id] && typeof paramsById[id] === "object" ? paramsById[id] : {};
+      const variables =
+        destination && destination.settings && Array.isArray(destination.settings.mi_workspace_variables)
+          ? destination.settings.mi_workspace_variables
+          : [];
+      const keys = [];
+      for (const variable of variables) {
+        if (variable && has(own, variable.name) && !keys.includes(variable.name)) keys.push(variable.name);
+      }
+      for (const key of Object.keys(own)) {
+        if (!keys.includes(key)) keys.push(key);
+      }
+      const values = keys
+        .map((key) => own[key])
+        .filter((value) => value !== null && value !== undefined)
+        .map((value) => String(value).trim())
+        .filter((value) => value !== "");
+      lines.push(values.length > 0 ? `${name}: ${values.join(" · ")}` : name);
+    }
+    return lines;
+  }
+
+  /**
+   * Find active destinations whose newest finished/error run failed
+   * Runs with status "waiting" or "running" are ignored; only ACTIVE exports count.
+   * @param {Object} segment - Segment object
+   * @param {Object[]} exports - Segment export runs (segment_export_destination_id, status, created)
+   * @param {Date} now - Reference time
+   * @returns {Array<{destinationId:string, created:string}>} Failed destinations with run time
+   */
+  function getFailedDestinationIds(segment, exports, now) {
+    if (!Array.isArray(exports)) return [];
+    const active = getActiveDestinationIds(segment, now);
+    if (active.length === 0) return [];
+    const newest = new Map();
+    for (const run of exports) {
+      if (!run || run.status === "waiting" || run.status === "running") continue;
+      const id = String(run.segment_export_destination_id);
+      if (!active.includes(id)) continue;
+      const current = newest.get(id);
+      const created = String(run.created || "");
+      if (!current || created > String(current.created || "")) newest.set(id, run);
+    }
+    return active
+      .filter((id) => newest.has(id) && newest.get(id).status === "error")
+      .map((id) => ({ destinationId: id, created: String(newest.get(id).created || "") }));
+  }
+
+  /**
    * Format profile count like Meiro: "999 profiles", "71,3k profiles", "5,5M profiles"
    * @param {number|null} count - customers_count
    * @returns {string} Formatted text, empty when unknown or zero
@@ -3018,6 +3104,12 @@
       this.users = new Map();
       this.tags = new Map();
       this.selected = new Set();
+      this.failedOnly = false; // "Last run failed" checkbox
+      this.exportsCache = new Map(); // segment id -> export runs (cleared when failed is toggled off)
+      this.checkProgress = "";
+      this.nativeSegments = new Map(); // segment id -> segment, for native row decoration
+      this.nativeState = "idle"; // idle | loading | ready | error
+      this.nativeToken = 0;
       this.nativeParams = parseSegmentListParams("");
       this.segments = null;
       this.viewState = "idle"; // idle | loading | ready | error
@@ -3106,7 +3198,14 @@
       const params = parseSegmentListParams(url);
       if (JSON.stringify(params) === JSON.stringify(this.nativeParams)) return;
       this.nativeParams = params;
-      if (this.selected.size > 0) this.scheduleReload();
+      if (this.isFilterActive()) this.scheduleReload();
+    }
+
+    /**
+     * @returns {boolean} True when our filtered list replaces the native table
+     */
+    isFilterActive() {
+      return this.selected.size > 0 || this.failedOnly;
     }
 
     /**
@@ -3221,6 +3320,30 @@
     }
 
     /**
+     * Fetch all segments for the given list filter state
+     * @param {Object} p - Result of parseSegmentListParams
+     * @returns {Promise<Object[]>}
+     */
+    fetchSegments(p) {
+      const limit = this.config.pageSize;
+      return this.fetchAllPages((offset) => {
+        const query = new URLSearchParams({
+          offset: String(offset),
+          limit: String(limit),
+          order_by: "created",
+          order_dir: "DESC",
+          name_filter: p.name_filter,
+          load_full_structure: "0",
+          show_my: p.show_my,
+          show_shared_with_me: p.show_shared_with_me,
+          show_foreign: p.show_foreign,
+        });
+        p.tag_ids.forEach((id) => query.append("tag_ids", id));
+        return `/api/segments?${query.toString()}`;
+      }, (data) => (data && data.segments) || []);
+    }
+
+    /**
      * Load all segments matching the native filter state
      */
     async loadSegments() {
@@ -3229,29 +3352,21 @@
       this.viewState = "loading";
       this.renderList();
       try {
-        const p = this.nativeParams;
-        const limit = this.config.pageSize;
         const [segments] = await Promise.all([
-          this.fetchAllPages((offset) => {
-            const query = new URLSearchParams({
-              offset: String(offset),
-              limit: String(limit),
-              order_by: "created",
-              order_dir: "DESC",
-              name_filter: p.name_filter,
-              load_full_structure: "0",
-              show_my: p.show_my,
-              show_shared_with_me: p.show_shared_with_me,
-              show_foreign: p.show_foreign,
-            });
-            p.tag_ids.forEach((id) => query.append("tag_ids", id));
-            return `/api/segments?${query.toString()}`;
-          }, (data) => (data && data.segments) || []),
+          this.fetchSegments(this.nativeParams),
           this.users.size === 0 && this.tags.size === 0 ? this.loadLookups() : Promise.resolve(),
         ]);
         if (token !== this.loadToken) return;
         this.segments = segments;
         this.viewState = "ready";
+        if (this.failedOnly) {
+          this.viewState = "checking";
+          this.checkProgress = "";
+          this.renderList();
+          await this.checkFailedRuns(token);
+          if (token !== this.loadToken) return;
+          this.viewState = "ready";
+        }
       } catch (error) {
         if (token !== this.loadToken) return;
         this.viewState = "error";
@@ -3260,12 +3375,59 @@
       this.renderList();
     }
 
+    /**
+     * Segments that pass the destination filter and actively export (candidates for the run check)
+     * @param {Date} now - Reference time
+     * @returns {Array<{segment:Object, ids:string[]}>} ids: selected matches, or all active ones
+     */
+    getDestinationMatches(now) {
+      return (this.segments || [])
+        .map((segment) => ({
+          segment,
+          ids:
+            this.selected.size > 0
+              ? getMatchingDestinationIds(segment, this.selected, now)
+              : getActiveDestinationIds(segment, now),
+        }))
+        .filter((entry) => entry.ids.length > 0);
+    }
+
+    /**
+     * Fetch export runs for candidate segments in parallel batches and cache them
+     * A failing segment is logged and left out of the cache (treated as unknown).
+     * @param {number} token - loadToken of the run; stops when superseded
+     */
+    async checkFailedRuns(token) {
+      const candidates = this.getDestinationMatches(new Date()).map((entry) => String(entry.segment.id));
+      const todo = candidates.filter((id) => !this.exportsCache.has(id));
+      let done = candidates.length - todo.length;
+      const batchSize = this.config.runsCheckBatch;
+      for (let start = 0; start < todo.length; start += batchSize) {
+        this.checkProgress = `Checking export runs… ${done}/${candidates.length}`;
+        this.renderList();
+        await Promise.all(
+          todo.slice(start, start + batchSize).map(async (id) => {
+            try {
+              const data = await this.apiGet(
+                `/api/segments/${encodeURIComponent(id)}/exports?offset=0&limit=${this.config.runsLimit}&order_by=created&order_dir=DESC&load_full_structure=0`,
+              );
+              this.exportsCache.set(id, (data && data.segment_exports) || []);
+            } catch (error) {
+              this.logger.error("ExportFilterManager", `Could not check export runs of segment ${id}`, error);
+            }
+          }),
+        );
+        if (token !== this.loadToken) return;
+        done = Math.min(candidates.length, done + batchSize);
+      }
+    }
+
     scheduleReload() {
       if (this.reloadTimeoutId) this.resourceManager.clearTimeout(this.reloadTimeoutId);
       this.reloadTimeoutId = this.resourceManager.registerTimeout(
         () => {
           this.reloadTimeoutId = null;
-          if (this.selected.size > 0) this.loadSegments();
+          if (this.isFilterActive()) this.loadSegments();
         },
         this.config.reloadDelay,
         "Export filter reload",
@@ -3280,9 +3442,26 @@
     toggleDestination(id, checked) {
       if (checked) this.selected.add(id);
       else this.selected.delete(id);
+      this.applyFilterChange();
+    }
+
+    /**
+     * Check/uncheck "Last run failed"; unchecking drops cached runs so a re-check is fresh
+     * @param {boolean} checked - New state
+     */
+    toggleFailed(checked) {
+      this.failedOnly = checked;
+      if (!checked) this.exportsCache.clear();
+      this.applyFilterChange();
+    }
+
+    /**
+     * Reload or remove our list after a filter checkbox changed
+     */
+    applyFilterChange() {
       this.updateButtonLabel();
       this.clearBulkSelection();
-      if (this.selected.size > 0) {
+      if (this.isFilterActive()) {
         this.loadSegments();
       } else {
         this.loadToken++;
@@ -3347,9 +3526,9 @@
     updateButtonLabel() {
       if (!this.button) return;
       const label = this.button.querySelector("span") || this.button;
-      label.textContent =
-        this.selected.size > 0 ? `${this.config.buttonLabel} (${this.selected.size})` : this.config.buttonLabel;
-      this.button.style.fontWeight = this.selected.size > 0 ? "600" : "";
+      const count = this.selected.size + (this.failedOnly ? 1 : 0);
+      label.textContent = count > 0 ? `${this.config.buttonLabel} (${count})` : this.config.buttonLabel;
+      this.button.style.fontWeight = count > 0 ? "600" : "";
     }
 
     toggleDropdown() {
@@ -3408,6 +3587,19 @@
         row.append(checkbox, text);
         this.dropdown.appendChild(row);
       }
+      const separator = document.createElement("div");
+      Object.assign(separator.style, { borderTop: "1px solid #e8e8e8", margin: "6px 0" });
+      this.dropdown.appendChild(separator);
+      const failedRow = document.createElement("label");
+      Object.assign(failedRow.style, { display: "flex", alignItems: "center", gap: "8px", padding: "4px 0", cursor: "pointer" });
+      const failedCheckbox = document.createElement("input");
+      failedCheckbox.type = "checkbox";
+      failedCheckbox.checked = this.failedOnly;
+      failedCheckbox.addEventListener("change", () => this.toggleFailed(failedCheckbox.checked));
+      const failedText = document.createElement("span");
+      failedText.textContent = "Last run failed";
+      failedRow.append(failedCheckbox, failedText);
+      this.dropdown.appendChild(failedRow);
     }
 
     onDocumentClick(event) {
@@ -3491,7 +3683,7 @@
     }
 
     renderList() {
-      if (this.selected.size === 0) return;
+      if (!this.isFilterActive()) return;
       const container = this.ensureListContainer();
       if (!container) return;
       container.textContent = "";
@@ -3500,38 +3692,76 @@
         this.renderMessage(container, "Loading segments…", true);
         return;
       }
+      if (this.viewState === "checking") {
+        this.renderMessage(container, this.checkProgress || "Checking export runs…", true);
+        return;
+      }
       if (this.viewState === "error") {
         this.renderMessage(container, "Could not load segments. Please try again later.", false);
         return;
       }
 
       const now = new Date();
-      const rows = (this.segments || [])
-        .map((segment) => ({ segment, ids: getMatchingDestinationIds(segment, this.selected, now) }))
-        .filter((entry) => entry.ids.length > 0)
-        .sort((a, b) => String(b.segment.created || "").localeCompare(String(a.segment.created || "")));
+      const candidates = this.getDestinationMatches(now);
+      let unknown = 0;
+      let entries = candidates.map((entry) => ({ ...entry, failed: [] }));
+      if (this.failedOnly) {
+        const relevant = this.selected.size > 0 ? this.selected : null;
+        entries = [];
+        for (const entry of candidates) {
+          const runs = this.exportsCache.get(String(entry.segment.id));
+          if (!runs) {
+            unknown++;
+            continue;
+          }
+          const failed = getFailedDestinationIds(entry.segment, runs, now).filter(
+            (item) => !relevant || relevant.has(item.destinationId),
+          );
+          if (failed.length > 0) entries.push({ ...entry, failed });
+        }
+      }
+      const rows = entries.sort((a, b) =>
+        String(b.segment.created || "").localeCompare(String(a.segment.created || "")),
+      );
       const names = Array.from(this.selected).map((id) => this.getDestinationName(id)).join(", ");
 
+      const noun = rows.length === 1 ? "segment" : "segments";
+      let countText;
+      if (this.selected.size > 0) {
+        countText = `${rows.length} ${noun} exporting to: ${names}${this.failedOnly ? " — last run failed" : ""}`;
+      } else {
+        countText = `${rows.length} ${noun} with failed last run`;
+      }
+      if (unknown > 0) {
+        countText += ` (${unknown} ${unknown === 1 ? "segment" : "segments"} could not be checked)`;
+      }
       const count = document.createElement("div");
       Object.assign(count.style, { padding: "8px 16px", fontWeight: "600", gridColumn: "1 / -1" });
-      count.textContent = `${rows.length} ${rows.length === 1 ? "segment" : "segments"} exporting to: ${names}`;
+      count.textContent = countText;
       container.appendChild(count);
 
       if (rows.length === 0) {
-        this.renderMessage(container, "No segments are actively exporting to the selected destinations.", false);
+        this.renderMessage(
+          container,
+          this.failedOnly
+            ? "No segments with a failed last run among the actively exporting ones."
+            : "No segments are actively exporting to the selected destinations.",
+          false,
+        );
         return;
       }
-      for (const entry of rows) container.appendChild(this.buildRow(entry.segment, entry.ids));
+      for (const entry of rows) container.appendChild(this.buildRow(entry.segment, entry.ids, entry.failed));
       this.syncCheckboxes();
     }
 
     /**
      * Build one list row mirroring the native 7-column layout
      * @param {Object} segment - Segment object
-     * @param {string[]} destinationIds - Selected destinations this segment exports to
+     * @param {string[]} destinationIds - Destinations whose export parameters are shown
+     * @param {Array<{destinationId:string, created:string}>} failed - Failed last runs
      * @returns {HTMLElement}
      */
-    buildRow(segment, destinationIds) {
+    buildRow(segment, destinationIds, failed) {
       const row = document.createElement("a");
       row.href = `/segments/custom/${segment.id}`;
       row.setAttribute("data-meiro-name", segment.name || "");
@@ -3540,10 +3770,10 @@
 
       const resolveUser = (id) => this.users.get(String(id)) || EM_DASH;
       const tagNames = (segment.tag_ids || []).map((id) => this.tags.get(String(id))).filter(Boolean);
-      const exportNames = destinationIds.map((id) => this.getDestinationName(id)).join(", ");
-      const small = (text, parent) => {
+      const paramLines = formatExportParams(segment, this.destinations, destinationIds);
+      const small = (text, parent, color) => {
         const line = document.createElement("div");
-        Object.assign(line.style, { fontSize: "12px", color: "#888", fontWeight: "400" });
+        Object.assign(line.style, { fontSize: "12px", color: color || "#888", fontWeight: "400" });
         line.textContent = text;
         parent.appendChild(line);
       };
@@ -3561,14 +3791,21 @@
         row.appendChild(cell);
       }
 
-      cells[0].title = `Exports to: ${exportNames}`;
+      cells[0].title = paramLines.join("\n");
       cells[0].appendChild(this.createRowCheckbox());
       const nameBox = document.createElement("div");
       const nameLine = document.createElement("div");
       nameLine.style.fontWeight = "600";
       nameLine.textContent = segment.name || "";
       nameBox.appendChild(nameLine);
-      small(`Exports to: ${exportNames}`, nameBox);
+      for (const line of paramLines) small(line, nameBox);
+      for (const item of failed || []) {
+        small(
+          `Last run failed: ${this.getDestinationName(item.destinationId)} (${formatExportDate(item.created)})`,
+          nameBox,
+          "#cf1322",
+        );
+      }
       cells[0].appendChild(nameBox);
 
       cells[1].textContent = tagNames.length ? tagNames.join(", ") : EM_DASH;
@@ -3592,7 +3829,7 @@
      */
     getViewRows() {
       const root =
-        this.selected.size > 0 && this.listContainer
+        this.isFilterActive() && this.listContainer
           ? this.listContainer
           : document.querySelector('[data-testid="table-body"]');
       return root ? Array.from(root.querySelectorAll('a[href^="/segments/custom/"]')) : [];
@@ -3609,7 +3846,7 @@
       const cell = row.querySelector('[data-testid="table-cell"]');
       if (!cell) return "";
       const clone = cell.cloneNode(true);
-      clone.querySelectorAll("[data-meiro-bulk-cb]").forEach((node) => node.remove());
+      clone.querySelectorAll("[data-meiro-bulk-cb], [data-meiro-params]").forEach((node) => node.remove());
       return clone.textContent.trim();
     }
 
@@ -3643,14 +3880,16 @@
      * Add checkboxes to native rows lacking one and the select-all checkbox to the name header
      */
     decorateRows() {
-      if (this.selected.size === 0 || !this.listContainer) {
+      if (!this.isFilterActive() || !this.listContainer) {
         const body = document.querySelector('[data-testid="table-body"]');
         if (body) {
           for (const row of body.querySelectorAll('a[href^="/segments/custom/"]')) {
-            if (row.querySelector("[data-meiro-bulk-cb]")) continue;
-            if (!extractSegmentIdFromHref(row.getAttribute("href"))) continue;
+            const id = extractSegmentIdFromHref(row.getAttribute("href"));
+            if (!id) continue;
             const cell = row.querySelector('[data-testid="table-cell"]');
-            if (cell) cell.insertBefore(this.createRowCheckbox(), cell.firstChild);
+            if (!cell) continue;
+            if (!row.querySelector("[data-meiro-bulk-cb]")) cell.insertBefore(this.createRowCheckbox(), cell.firstChild);
+            this.decorateRowParams(cell, id);
           }
         }
       }
@@ -3676,6 +3915,58 @@
         }
       }
       this.syncCheckboxes();
+    }
+
+    /**
+     * Show export parameter lines under a native row's name; rows are recycled by React,
+     * so the block is keyed by segment ID and rebuilt when the ID changes.
+     * @param {HTMLElement} cell - Native name cell
+     * @param {string} id - Segment ID read from the row href
+     */
+    decorateRowParams(cell, id) {
+      const existing = cell.querySelector("[data-meiro-params]");
+      if (existing && existing.getAttribute("data-meiro-params") === id) return;
+      if (existing) existing.remove();
+      const segment = this.nativeSegments.get(id);
+      if (!segment || !this.destinations) return;
+      const lines = formatExportParams(segment, this.destinations, getActiveDestinationIds(segment, new Date()));
+      if (lines.length === 0) return;
+      const block = document.createElement("div");
+      block.setAttribute("data-meiro-params", id);
+      for (const text of lines) {
+        const line = document.createElement("div");
+        Object.assign(line.style, { fontSize: "12px", color: "#888", fontWeight: "400" });
+        line.textContent = text;
+        block.appendChild(line);
+      }
+      const children = Array.from(cell.children).filter((el) => !el.hasAttribute("data-meiro-bulk-cb"));
+      const nameElement = children[children.length - 1] || cell;
+      // The native name element is a horizontal flex row (icon + name text): put the block inside
+      // the name text element so it stacks under the name without moving the icon.
+      const nameText = Array.from(nameElement.children).filter((el) => el.tagName === "SPAN").pop();
+      (nameText || nameElement).appendChild(block);
+    }
+
+    /**
+     * Load all segments (regardless of native filters) once per page visit for native row decoration
+     */
+    async loadNativeSegments() {
+      const token = ++this.nativeToken;
+      this.nativeState = "loading";
+      try {
+        const [segments] = await Promise.all([
+          this.fetchSegments(parseSegmentListParams("")),
+          this.destinations ? Promise.resolve() : this.loadDestinations(),
+        ]);
+        if (token !== this.nativeToken) return;
+        this.nativeSegments = new Map(segments.map((segment) => [String(segment.id), segment]));
+        this.nativeState = "ready";
+        this.decorateRows();
+      } catch (error) {
+        if (token !== this.nativeToken) return;
+        this.nativeState = "error";
+        this.logger.error("ExportFilterManager", "Failed to load segments for export parameters", error);
+      }
     }
 
     /**
@@ -3858,7 +4149,7 @@
       this.bulkDeleting = false;
       this.bulkSelected.clear();
       const summary = summarizeDeleteResults(results);
-      if (this.selected.size > 0) {
+      if (this.isFilterActive()) {
         this.bulkMessage = summary;
         this.loadSegments();
       } else {
@@ -3880,9 +4171,10 @@
         return;
       }
       this.ensureButton();
+      if (this.nativeState === "idle") this.loadNativeSegments();
       this.decorateRows();
       if (!this.bulkBar && (this.bulkMessage || this.bulkSelected.size > 0)) this.renderBulkBar();
-      if (this.selected.size > 0 && this.viewState !== "idle") {
+      if (this.isFilterActive() && this.viewState !== "idle") {
         const body = document.querySelector('[data-testid="table-body"]');
         const needsFix =
           body &&
@@ -3895,7 +4187,16 @@
 
     teardownPageUi() {
       const hasBulkUi = this.bulkBar || this.bulkModal || this.headerCheckbox || this.bulkSelected.size > 0;
-      if (!this.button && !this.dropdown && !this.listContainer && this.selected.size === 0 && !hasBulkUi) return;
+      if (
+        !this.button &&
+        !this.dropdown &&
+        !this.listContainer &&
+        !this.isFilterActive() &&
+        this.nativeState === "idle" &&
+        !hasBulkUi
+      ) {
+        return;
+      }
       this.closeBulkModal();
       this.bulkSelected.clear();
       this.bulkMessage = "";
@@ -3912,6 +4213,12 @@
       if (this.button && this.button.parentNode) this.button.parentNode.removeChild(this.button);
       this.button = null;
       this.selected.clear();
+      this.failedOnly = false;
+      this.exportsCache.clear();
+      this.nativeToken++;
+      this.nativeState = "idle";
+      this.nativeSegments = new Map();
+      document.querySelectorAll("[data-meiro-params]").forEach((node) => node.remove());
       this.segments = null;
       this.viewState = "idle";
     }
@@ -4303,6 +4610,9 @@
   if (typeof module === "object" && module.exports) {
     module.exports = {
       isExportActive,
+      getActiveDestinationIds,
+      formatExportParams,
+      getFailedDestinationIds,
       getMatchingDestinationIds,
       segmentMatchesDestinations,
       formatProfilesCount,
